@@ -1,0 +1,5 @@
+{
+  "lib": "godot_rapier3d.switch.arm64",
+  "entry_symbol": "rapier_3d_init",
+  "gdextension_path": "libgodot://godot_rapier3d.switch.arm64"
+}

@@ -1,0 +1,143 @@
+#!/usr/bin/env python
+Import("env")
+
+import glob
+import os
+import shutil
+import subprocess
+
+pkg_dir = Dir(".").abspath
+pkg_ver = "v0.36.1"
+repo_url = "https://github.com/appsinacup/godot-rapier-physics.git"
+rust_target = "aarch64-unknown-linux-gnu"
+src_dir = os.path.join(env["BUILD_DIR"], "sources", "godot-rapier-physics")
+
+def apply_local_patches(repo_dir, patches_dir):
+  patch_files = sorted(glob.glob(os.path.join(patches_dir, "*.patch")))
+  if not patch_files:
+    return
+
+  patched_crates = {}
+  cargo_home = os.environ.get("CARGO_HOME", os.path.expanduser("~/.cargo"))
+  fetched = False
+
+  for patch_file in patch_files:
+    with open(patch_file, "rb") as pf:
+      patch_data = pf.read()
+
+    for line in patch_data.decode("utf-8", errors="ignore").splitlines():
+      if line.startswith("--- a/vendor/") or line.startswith("+++ b/vendor/"):
+        parts = line.split("/")
+        if len(parts) >= 3:
+          vendor_name = parts[2]
+          crate_name = vendor_name.replace("_", "-")
+          target_dir = os.path.join(repo_dir, "vendor", vendor_name)
+          if not os.path.exists(target_dir):
+            if not fetched:
+              subprocess.check_call(["cargo", "fetch"], cwd=repo_dir)
+              fetched = True
+            matches = sorted(glob.glob(os.path.join(cargo_home, "registry", "src", "*", f"{crate_name}-*")))
+            exact = [
+              m for m in matches
+              if os.path.basename(m).startswith(f"{crate_name}-")
+              and os.path.basename(m)[len(crate_name) + 1:len(crate_name) + 2].isdigit()
+            ]
+            if not exact:
+              raise RuntimeError(f"Crate '{crate_name}' not found in CARGO_HOME")
+            os.makedirs(os.path.dirname(target_dir), exist_ok=True)
+            shutil.copytree(exact[-1], target_dir)
+          patched_crates[crate_name] = vendor_name
+
+    check = subprocess.run(
+      ["patch", "-p1", "--reverse", "--dry-run", "--silent"],
+      input=patch_data,
+      cwd=repo_dir,
+      stdout=subprocess.DEVNULL,
+      stderr=subprocess.DEVNULL,
+    )
+    if check.returncode != 0:
+      print(f"applying patch: {os.path.basename(patch_file)}")
+      subprocess.run(
+        ["patch", "-p1", "--batch"],
+        input=patch_data,
+        cwd=repo_dir,
+        check=True,
+      )
+
+  if patched_crates:
+    cargo_cfg_dir = os.path.join(repo_dir, ".cargo")
+    os.makedirs(cargo_cfg_dir, exist_ok=True)
+    with open(os.path.join(cargo_cfg_dir, "config.toml"), "w", encoding="utf-8") as f:
+      f.write("[patch.crates-io]\n")
+      for crate_name, vendor_name in sorted(patched_crates.items()):
+        f.write(f'{crate_name} = {{ path = "vendor/{vendor_name}" }}\n')
+
+def strip_and_weaken_rust_staticlib(env, lib_path):
+  # strip linux .init_array/.ctors constructors to prevent crashes before main() on switch,
+  # and weaken rust runtime symbols that conflict with mesa-switch (libvulkan.a).
+  nm_out = subprocess.check_output([env["NM"], "--defined-only", "-g", lib_path], text=True)
+  objcopy_args = ["--remove-section=.init_array*", "--remove-section=.ctors*"]
+
+  rust_runtime_prefixes = (
+    "__rust_",
+    "rust_eh_personality",
+    "rust_begin_unwind",
+    "rust_panic",
+  )
+
+  for line in nm_out.splitlines():
+    parts = line.split()
+    if len(parts) == 3:
+      sym = parts[2]
+      if sym.startswith(rust_runtime_prefixes) or "EMPTY_PANIC" in sym:
+        objcopy_args.append(f"--weaken-symbol={sym}")
+
+  subprocess.check_call([env["OBJCOPY"]] + objcopy_args + [lib_path])
+
+
+for dim in ("2d", "3d"):
+  pkg_name = f"godot_rapier{dim}"
+  out_name = f"{pkg_name}.switch.arm64"
+  features = f"single-dim{dim[0]},serde-serialize,api-4-7,godot/lazy-function-tables"
+  out_target = os.path.join(env["BUILD_DIR"], pkg_name, f"lib{out_name}.a")
+
+  def make_builder(current_pkg, current_out, current_features):
+    def build_rapier(target, source, env):
+      if not os.path.exists(src_dir):
+        os.makedirs(os.path.dirname(src_dir), exist_ok=True)
+        subprocess.check_call(["git", "clone", "--depth", "1", "--branch", pkg_ver, repo_url, src_dir])
+
+      apply_local_patches(src_dir, pkg_dir)
+
+      cargo_env = os.environ.copy()
+      cargo_env["RUSTFLAGS"] = (
+        "-C target-cpu=cortex-a57 "
+        "-C target-feature=+crc,+aes,+sha2 "
+        "-C relocation-model=pic "
+        "-C panic=abort"
+      )
+
+      subprocess.check_call([
+        "cargo", "rustc", "--release",
+        "--target", rust_target,
+        "--lib", "--crate-type=staticlib",
+        "--no-default-features",
+        f"--features={current_features}",
+      ], cwd=src_dir, env=cargo_env)
+
+      built_a = os.path.join(src_dir, "target", rust_target, "release", "libgodot_rapier.a")
+      strip_and_weaken_rust_staticlib(env, built_a)
+
+      env.PackageExtension(
+        pkg_dir=pkg_dir,
+        pkg_name=current_pkg,
+        out_name=current_out,
+        sub_dir=current_pkg,
+        built_a_path=built_a,
+      )
+
+    return build_rapier
+
+  cmd = env.Command(out_target, [], make_builder(pkg_name, out_name, features))
+  env.AlwaysBuild(cmd)
+  env.Default(cmd)
